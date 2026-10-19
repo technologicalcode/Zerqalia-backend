@@ -1,0 +1,13 @@
+{
+  "name": "@zerqalia/worker",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build": "echo 'Worker entry is compiled by @zerqalia/api (worker.main.js)'",
+    "start": "node ../api/dist/worker.main.js",
+    "start:dev": "pnpm --filter @zerqalia/api exec nest start --watch --entryFile worker.main",
+    "start:prod": "node ../api/dist/worker.main.js",
+    "typecheck": "echo 'typecheck covered by @zerqalia/api'",
+    "lint": "echo 'lint covered by @zerqalia/api'"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "./dist",
+    "rootDir": "../api/src",
+    "baseUrl": "./",
+    "declaration": false,
+    "declarationMap": false,
+    "incremental": true,
+    "strictPropertyInitialization": false,
+    "noUncheckedIndexedAccess": false,
+    "paths": {
+      "@zerqalia/shared": ["../../packages/shared/src"]
+    }
+  },
+  "include": ["../api/src/worker.main.ts", "../api/src/**/*.ts"],
+  "exclude": ["../api/src/**/*.spec.ts"]
+}
