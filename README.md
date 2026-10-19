@@ -1,90 +1,67 @@
-# ZERQALIA backend
+# zerqalia-backend
 
-Visión de tus métricas en lenguaje humano. **Conecta. Pregunta. Comprende.**
+NestJS · PostgreSQL · Prisma · BullMQ · Redis
 
-API REST NestJS + worker BullMQ + PostgreSQL + Prisma. El frontend vive fuera de esta carpeta.
+**ZERQALIA Backend V1** — Conecta. Pregunta. Comprende.
 
-## Requisitos
+API y worker para la plataforma de métricas en lenguaje humano. El backend conecta APIs declaradas, exige contexto funcional aprobado y explica resultados reales usando IA.
 
-- Node.js 22+
-- pnpm 10 (`npm i -g pnpm@10`)
-- Docker (PostgreSQL y Redis)
-
-## Arranque local
+## Setup local
 
 ```bash
-cd backend
 cp .env.example .env
-# genera una clave de cifrado: openssl rand -hex 32  → ENCRYPTION_KEY
 docker compose up -d postgres redis
 pnpm install
 pnpm prisma:generate
-pnpm prisma:migrate:deploy
+pnpm prisma migrate deploy
 pnpm prisma:seed
-pnpm dev:api      # http://localhost:3001
-pnpm dev:worker   # proceso de colas
+pnpm dev:api
 ```
 
-Con `QUEUE_DRIVER=inline` la API procesa ejecuciones y reportes en el mismo proceso (útil sin worker).
-
-Swagger: [http://localhost:3001/docs](http://localhost:3001/docs)
-
-## Demostración
-
-Tras el seed:
-
-- Usuario: `demo@zerqalia.app` / `demo1234`
-- Organización: Clínica Demo
-- Dos fuentes **simuladas** (Clínica Norte y Clínica Sur), no sistemas reales
-
-Pregunta de ejemplo:
-
-> Compara las atenciones de este mes con el mes anterior y genera un Excel con las diferencias
-
-`POST /api/v1/conversations/:id/messages` encola la ejecución. Consulta `GET /api/v1/executions/:id` y descarga el Excel cuando el reporte esté `READY`.
-
-## Proveedor de IA
-
-`IA_PROVIDER` (alias `AI_PROVIDER`): `mock` | `openai` | `groq` | `deepseek`.
-
-Misma idea que BBS: se usa el preferido y, si falla, el siguiente con clave. Claves en `.env`:
-
-```
-IA_PROVIDER=openai
-OPENAI_API_KEY=
-OPENAI_MODEL=gpt-4.1-mini
-GROQ_API_KEY=
-DEEPSEEK_API_KEY=
-DEEPSEEK_MODEL=deepseek-chat
+En otra terminal (opcional, para procesar colas):
+```bash
+pnpm dev:worker
 ```
 
-Sin keys el proceso arranca con `mock`. El orquestador no cambia.
+Documentación Swagger: `http://localhost:3000/docs`
 
-## Registro de empresas
+## Arquitectura
 
-`POST /api/v1/auth/register` crea usuario, organización, rol OWNER y plan Starter en una transacción. El RUC no es obligatorio. Ver [docs/auth.md](docs/auth.md) y el contrato en [docs/api.md](docs/api.md).
+| Componente | Descripción |
+|---|---|
+| `apps/api` | Servidor HTTP REST (`/api/v1`) — NestJS |
+| `apps/worker` | Worker BullMQ independiente — mismos módulos que la API |
+| `packages/shared` | Tipos, contratos Zod y utilidades compartidas |
+| `prisma/` | Schema y migraciones PostgreSQL |
 
-En desarrollo el onboarding de cuatro pasos vive en `/registrar` del frontend. Se puede omitir la conexión de APIs.
+Ver [docs/architecture.md](./docs/architecture.md) para el flujo completo.
 
-## Pruebas
+## Variables de entorno clave
+
+| Variable | Descripción |
+|---|---|
+| `DATABASE_URL` | PostgreSQL connection string |
+| `REDIS_URL` | Redis URL para BullMQ |
+| `JWT_SECRET` | Secreto para firmar tokens |
+| `ENCRYPTION_KEY` | AES-256-GCM para credenciales de integración |
+| `AI_PROVIDER` | `mock` \| `openai` \| `groq` \| `deepseek` |
+| `OPENAI_API_KEY` | Clave OpenAI (opcional si `AI_PROVIDER=mock`) |
+
+## Scripts
 
 ```bash
-pnpm test          # unitarias (sin Docker)
-pnpm test:e2e      # requiere Postgres en DATABASE_URL
-pnpm typecheck
-pnpm lint
+pnpm dev:api              # API en modo desarrollo
+pnpm dev:worker           # Worker en modo desarrollo
+pnpm test                 # Tests unitarios
+pnpm test:e2e             # Tests e2e
+pnpm prisma:migrate       # Nueva migración
+pnpm prisma:studio        # Prisma Studio (UI de base de datos)
+pnpm build                # Build de producción (api + worker + shared)
 ```
 
-## Docker completo
+## Decisiones de arquitectura
 
-```bash
-docker compose up --build
-```
-
-Levanta PostgreSQL, Redis, API y worker.
-
-## Variables
-
-Ver `.env.example`. Obligatorio: `DATABASE_URL`, `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET` (≥32), `ENCRYPTION_KEY` (64 hex).
-
-En producción deja `ALLOW_PRIVATE_NETWORKS=false` y `ALLOW_INSECURE_HTTP=false`.
+- [001 — Monolito NestJS con worker separado](./docs/decisions/001-monolito-worker.md)
+- [002 — Solo operaciones GET ejecutables en V1](./docs/decisions/002-solo-get-en-v1.md)
+- [003 — Aislamiento por consulta y FK, RLS más adelante](./docs/decisions/003-rls-aplazado.md)
+- [004 — Proveedores de IA intercambiables](./docs/decisions/004-proveedores-ia.md)
