@@ -3,10 +3,12 @@ import { DataSensitivity, HttpMethod, OperationLifecycle } from '@prisma/client'
 import {
   IsBoolean,
   IsEnum,
+  IsIn,
   IsInt,
   IsObject,
   IsOptional,
   IsString,
+  IsUUID,
   Max,
   MaxLength,
   Min,
@@ -25,8 +27,8 @@ export class CreateOperationDto {
   @IsString()
   description?: string;
 
-  @ApiProperty({ enum: HttpMethod })
-  @IsEnum(HttpMethod)
+  @ApiProperty({ enum: [HttpMethod.GET, HttpMethod.POST], description: 'PUT, PATCH y DELETE nunca se admiten (principio de solo lectura).' })
+  @IsIn([HttpMethod.GET, HttpMethod.POST])
   httpMethod!: HttpMethod;
 
   @ApiProperty({ example: '/atenciones' })
@@ -46,6 +48,16 @@ export class CreateOperationDto {
   @Min(500)
   @Max(60_000)
   timeoutMs?: number;
+
+  @ApiPropertyOptional({ description: 'Ruta de autenticación a usar para obtener el token (opcional).' })
+  @IsOptional()
+  @IsUUID()
+  authRouteId?: string;
+
+  @ApiPropertyOptional({ description: 'Obligatorio en true si httpMethod es POST: confirma que el administrador declaró este endpoint como de solo consulta.' })
+  @IsOptional()
+  @IsBoolean()
+  readOnlyDeclared?: boolean;
 }
 
 export class UpdateOperationDto {
@@ -78,6 +90,16 @@ export class UpdateOperationDto {
   @IsOptional()
   @IsEnum(DataSensitivity)
   sensitivity?: DataSensitivity;
+
+  @ApiPropertyOptional({ description: 'Ruta de autenticación a usar para obtener el token (cadena vacía para quitarla).' })
+  @IsOptional()
+  @IsString()
+  authRouteId?: string;
+
+  @ApiPropertyOptional({ description: 'Confirma que este endpoint, aunque no sea GET, es de solo consulta.' })
+  @IsOptional()
+  @IsBoolean()
+  readOnlyDeclared?: boolean;
 }
 
 export class CreateContextDto {

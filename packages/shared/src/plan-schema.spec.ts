@@ -65,4 +65,41 @@ describe('ExecutionPlanSchema', () => {
     );
     expect(parsed.steps).toHaveLength(0);
   });
+
+  it('descarta parámetros que el endpoint no declara y los informa', () => {
+    const catalog = [
+      {
+        id: '00000000-0000-4000-8000-000000000012',
+        name: 'Citas',
+        path: '/api/citas',
+        argumentSchema: { type: 'object', properties: { sede_id: { type: 'string' } } },
+      },
+    ];
+    const parsed = ExecutionPlanSchema.parse(
+      normalizeExecutionPlan(
+        {
+          expectedOutput: 'answer',
+          steps: [{ operationId: catalog[0].id, arguments: { from: '2026-11-01', to: '2026-11-30', sede_id: '1' } }],
+          calculations: [{ groupBy: [{ field: 'sede_nombre' }], metrics: [{ aggregate: 'count' }] }],
+        },
+        catalog,
+        '¿cuántas citas hay por sede?',
+      ),
+    );
+    expect(parsed.steps[0]?.arguments).toEqual({ sede_id: '1' });
+    expect(parsed.steps[0]?.ignoredArguments).toEqual(['from', 'to']);
+    expect(parsed.calculations[0]).toMatchObject({ id: 'calc_1', groupBy: [{ field: 'sede_nombre' }] });
+  });
+
+  it('no agrega fechas que la IA no pidió', () => {
+    const catalog = [{ id: '00000000-0000-4000-8000-000000000013', name: 'Ventas', path: '/ventas' }];
+    const parsed = ExecutionPlanSchema.parse(
+      normalizeExecutionPlan(
+        { expectedOutput: 'answer', steps: [{ operationId: catalog[0].id, arguments: {} }] },
+        catalog,
+        '¿cuál es el total de ventas de este mes?',
+      ),
+    );
+    expect(parsed.steps[0]?.arguments).toEqual({});
+  });
 });

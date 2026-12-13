@@ -18,6 +18,8 @@ describe('MockAIProvider', () => {
           purpose: 'Consultar atenciones',
           functionalDescription: 'Atenciones por fecha',
           argumentSchema: {},
+          fieldDefinitions: {},
+          examples: {},
           integrationName: 'Norte',
         },
       ],

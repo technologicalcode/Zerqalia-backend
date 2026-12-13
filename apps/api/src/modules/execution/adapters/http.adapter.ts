@@ -1,9 +1,24 @@
-import axios, { AxiosError } from 'axios';
+import axios, { AxiosError, AxiosResponse } from 'axios';
 import { AuthMethod, Integration } from '@prisma/client';
 import { ErrorCodes } from '@zerqalia/shared';
 import { AppError } from '../../../common/errors/app-error';
 import { SsrfPolicy, assertRedirectTarget, parseIntegrationUrl, resolveAndAssertHost } from '../../../common/ssrf/ssrf';
 import { SecretPayload } from '../../integrations/integrations.service';
+import { extractRows } from '../result-normalizer';
+
+/** Cabecera con el token obtenido de una ruta de autenticación. */
+export interface AppliedAuth {
+  header: string;
+  value: string;
+  refresh?: () => Promise<{ header: string; value: string }>;
+}
+
+/** La fuente respondió 401/403: permite reintentar una vez con un token nuevo. */
+export class SourceAuthRejected extends AppError {
+  constructor(public readonly httpStatus: number) {
+    super(ErrorCodes.SOURCE_FAILED, `Autenticación rechazada por la fuente (HTTP ${httpStatus})`, 502);
+  }
+}
 
 export class HttpRestAdapter {
   constructor(private readonly policy: SsrfPolicy) {}
@@ -14,6 +29,7 @@ export class HttpRestAdapter {
     method: 'GET';
     args: Record<string, unknown>;
     secret: SecretPayload | null;
+    auth?: AppliedAuth;
     timeoutMs: number;
     maxResponseBytes: number;
   }): Promise<{ payload: unknown; rowCount: number }> {
@@ -22,23 +38,19 @@ export class HttpRestAdapter {
       path: input.path,
       args: input.args,
       secret: input.secret,
+      auth: input.auth,
       timeoutMs: input.timeoutMs,
       maxResponseBytes: input.maxResponseBytes,
     });
     const payload = response.data;
-    const rows = Array.isArray(payload)
-      ? payload.length
-      : Array.isArray((payload as { items?: unknown[] })?.items)
-        ? (payload as { items: unknown[] }).items.length
-        : 1;
-    return { payload, rowCount: rows };
+    return { payload, rowCount: extractRows(payload).length };
   }
 
-  /** GET autenticado para probar conectividad. No sigue redirecciones. */
   async probe(input: {
     integration: Integration;
     path: string;
     secret: SecretPayload | null;
+    auth?: AppliedAuth;
     timeoutMs: number;
     maxResponseBytes: number;
   }): Promise<{ statusCode: number; durationMs: number; contentType: string | null }> {
@@ -48,6 +60,7 @@ export class HttpRestAdapter {
       path: input.path,
       args: {},
       secret: input.secret,
+      auth: input.auth,
       timeoutMs: input.timeoutMs,
       maxResponseBytes: input.maxResponseBytes,
     });
@@ -58,11 +71,49 @@ export class HttpRestAdapter {
     };
   }
 
+  /** Login contra la fuente para obtener JSON con el token. */
+  async authenticate(input: {
+    integration: Integration;
+    method: 'GET' | 'POST';
+    path: string;
+    format: 'json' | 'form';
+    fields: Record<string, string>;
+    secret: SecretPayload | null;
+    timeoutMs: number;
+    maxResponseBytes: number;
+  }): Promise<{ status: number; data: unknown; durationMs: number }> {
+    const started = Date.now();
+    const response =
+      input.method === 'GET'
+        ? await this.requestGet({
+            integration: input.integration,
+            path: input.path,
+            args: input.fields,
+            secret: input.secret,
+            timeoutMs: input.timeoutMs,
+            maxResponseBytes: Math.min(input.maxResponseBytes, 65_536),
+          })
+        : await this.requestPost({
+            integration: input.integration,
+            path: input.path,
+            fields: input.fields,
+            format: input.format,
+            secret: input.secret,
+            timeoutMs: input.timeoutMs,
+            maxResponseBytes: Math.min(input.maxResponseBytes, 65_536),
+          });
+    if (typeof response.data !== 'object' || response.data === null) {
+      throw new AppError(ErrorCodes.SOURCE_FAILED, 'La ruta de autenticación no devolvió JSON', 502);
+    }
+    return { status: response.status, data: response.data, durationMs: Date.now() - started };
+  }
+
   private async requestGet(input: {
     integration: Integration;
     path: string;
     args: Record<string, unknown>;
     secret: SecretPayload | null;
+    auth?: AppliedAuth;
     timeoutMs: number;
     maxResponseBytes: number;
   }) {
@@ -70,16 +121,64 @@ export class HttpRestAdapter {
     await resolveAndAssertHost(url, this.policy);
 
     const headers: Record<string, string> = { Accept: 'application/json' };
-    this.applyAuth(headers, input.integration.authMethod, input.secret, input.integration.authHeaderName);
+    this.applyIntegrationAuth(headers, input.integration.authMethod, input.secret, input.integration.authHeaderName);
+    if (input.auth) headers[input.auth.header] = input.auth.value;
 
+    return this.send(url, 'GET', headers, undefined, input.timeoutMs, input.maxResponseBytes, input.auth);
+  }
+
+  private async requestPost(input: {
+    integration: Integration;
+    path: string;
+    fields: Record<string, string>;
+    format: 'json' | 'form';
+    secret: SecretPayload | null;
+    timeoutMs: number;
+    maxResponseBytes: number;
+  }) {
+    const base = parseIntegrationUrl(input.integration.baseUrl.replace(/\/$/, ''));
+    let resolvedPath = input.path.startsWith('/') ? input.path : `/${input.path}`;
+    const prefix = base.pathname.replace(/\/$/, '');
+    const url = new URL(base.origin + prefix + resolvedPath);
+    if (url.origin !== base.origin) {
+      throw new AppError(ErrorCodes.SSRF_BLOCKED, 'La ruta no puede cambiar el origen', 400);
+    }
+    await resolveAndAssertHost(url, this.policy);
+
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    let body: string;
+    if (input.format === 'form') {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      const form = new URLSearchParams();
+      for (const [k, v] of Object.entries(input.fields)) form.set(k, v);
+      body = form.toString();
+    } else {
+      headers['Content-Type'] = 'application/json';
+      body = JSON.stringify(input.fields);
+    }
+    this.applyIntegrationAuth(headers, input.integration.authMethod, input.secret, input.integration.authHeaderName);
+
+    return this.send(url, 'POST', headers, body, input.timeoutMs, input.maxResponseBytes);
+  }
+
+  private async send(
+    url: URL,
+    method: 'GET' | 'POST',
+    headers: Record<string, string>,
+    data: string | undefined,
+    timeoutMs: number,
+    maxResponseBytes: number,
+    auth?: AppliedAuth,
+  ): Promise<AxiosResponse> {
     try {
       return await axios.request({
         url: url.toString(),
-        method: 'GET',
+        method,
         headers,
-        timeout: input.timeoutMs,
-        maxContentLength: input.maxResponseBytes,
-        maxBodyLength: input.maxResponseBytes,
+        data,
+        timeout: timeoutMs,
+        maxContentLength: maxResponseBytes,
+        maxBodyLength: maxResponseBytes,
         maxRedirects: 0,
         validateStatus: (s) => s >= 200 && s < 300,
       });
@@ -96,11 +195,12 @@ export class HttpRestAdapter {
         }
         const status = ax.response?.status;
         if (status === 401 || status === 403) {
-          throw new AppError(
-            ErrorCodes.SOURCE_FAILED,
-            `Autenticación rechazada por la fuente (HTTP ${status})`,
-            502,
-          );
+          if (auth?.refresh) {
+            const fresh = await auth.refresh();
+            headers[fresh.header] = fresh.value;
+            return this.send(url, method, headers, data, timeoutMs, maxResponseBytes);
+          }
+          throw new SourceAuthRejected(status);
         }
         throw new AppError(
           ErrorCodes.SOURCE_FAILED,
@@ -125,7 +225,8 @@ export class HttpRestAdapter {
       }
     }
     if (!resolvedPath.startsWith('/')) resolvedPath = `/${resolvedPath}`;
-    const url = new URL(base.origin + resolvedPath);
+    const prefix = base.pathname.replace(/\/$/, '');
+    const url = new URL(base.origin + prefix + resolvedPath);
     for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
     if (url.origin !== base.origin) {
       throw new AppError(ErrorCodes.SSRF_BLOCKED, 'La ruta no puede cambiar el origen', 400);
@@ -133,7 +234,7 @@ export class HttpRestAdapter {
     return url;
   }
 
-  private applyAuth(
+  private applyIntegrationAuth(
     headers: Record<string, string>,
     method: AuthMethod,
     secret: SecretPayload | null,

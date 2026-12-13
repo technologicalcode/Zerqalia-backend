@@ -66,6 +66,17 @@ enum DataSensitivity {
   HIGH
 }
 
+enum OperationTestStatus {
+  UNTESTED
+  PASSED
+  FAILED
+}
+
+enum AuthBodyFormat {
+  JSON
+  FORM
+}
+
 enum HttpMethod {
   GET
   POST
@@ -224,6 +235,7 @@ model Organization {
   auditLogs         AuditLog[]
   notifications     Notification[]
   integrationSecrets IntegrationSecret[]
+  authRoutes         AuthRoute[]
 }
 
 model OrganizationMember {
@@ -364,9 +376,46 @@ model Integration {
   secrets        IntegrationSecret[]
   specifications ApiSpecification[]
   operations     Operation[]
+  authRoutes     AuthRoute[]
 
   @@unique([id, organizationId])
   @@index([organizationId, status])
+}
+
+/// Endpoint de login/token de la empresa (ruta base = Integration).
+model AuthRoute {
+  id                    String              @id @default(uuid()) @db.Uuid
+  organizationId        String              @db.Uuid
+  integrationId         String              @db.Uuid
+  name                  String
+  description           String              @default("")
+  httpMethod            HttpMethod          @default(POST)
+  path                  String
+  bodyFormat            AuthBodyFormat      @default(JSON)
+  staticFields          Json
+  credentialsCiphertext String?
+  tokenPath             String
+  expiresInPath         String?
+  ttlSeconds            Int                 @default(300)
+  tokenHeader           String              @default("Authorization")
+  tokenPrefix           String              @default("Bearer ")
+  enabled               Boolean             @default(true)
+  testStatus            OperationTestStatus @default(UNTESTED)
+  lastTestedAt          DateTime?
+  lastTestError         String?
+  lastTestStatusCode    Int?
+  lastTestDurationMs    Int?
+  createdById           String?             @db.Uuid
+  createdAt             DateTime            @default(now())
+  updatedAt             DateTime            @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  integration  Integration  @relation(fields: [integrationId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  operations   Operation[]
+
+  @@unique([id, organizationId])
+  @@unique([organizationId, name])
+  @@index([organizationId, integrationId])
 }
 
 model IntegrationSecret {
@@ -414,17 +463,23 @@ model Operation {
   timeoutMs        Int                @default(10000)
   maxResponseBytes Int                @default(524288)
   sensitivity      DataSensitivity    @default(MEDIUM)
+  requiresAuth     Boolean            @default(false)
+  authRouteId      String?            @db.Uuid
+  readOnlyDeclared Boolean            @default(false)
+  staticBody       Json?
   createdAt        DateTime           @default(now())
   updatedAt        DateTime           @updatedAt
 
   organization    Organization              @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   integration     Integration               @relation(fields: [integrationId, organizationId], references: [id, organizationId], onDelete: Cascade)
+  authRoute       AuthRoute?                @relation(fields: [authRouteId, organizationId], references: [id, organizationId], onDelete: NoAction)
   contexts        OperationContextVersion[]
   toolExecutions  ToolExecution[]
 
   @@unique([id, organizationId])
   @@unique([organizationId, integrationId, slug])
   @@index([organizationId, enabled, lifecycle])
+  @@index([authRouteId])
 }
 
 model OperationContextVersion {

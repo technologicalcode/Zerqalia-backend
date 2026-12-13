@@ -73,6 +73,13 @@ El contrato plano `{ name, email, password, organizationName }` sigue funcionand
 
 `PATCH .../onboarding` solo admite `{ "action": "skip_integration" }`. El cliente no puede fijar `COMPLETED` a mano. Una prueba de conexión exitosa también completa el onboarding. Omitir no crea integraciones.
 
+## Fuentes — autenticaciones (listado)
+
+- `GET /organizations/:organizationId/sources/authentications` — todas las autenticaciones de la org (opcional `?baseRouteId=` = id de Integration). Sin secretos; incluye `baseRoute` (`baseUrl`, nombre) para el selector del UI.
+- `GET /organizations/:organizationId/auth-routes` — alias (`?integrationId=`). Misma respuesta.
+
+Alta/edición/prueba de autenticaciones: pendiente de CRUD en `/sources/authentications` (hoy la tabla `AuthRoute` existe; el listado devuelve `[]` hasta persistir registros).
+
 ## Integraciones y OpenAPI
 - `GET|POST /organizations/:organizationId/integrations`
 - `POST /organizations/:organizationId/integrations/demo/bootstrap` — crea (o repara) las fuentes `DEMO_REST` con operaciones y contexto aprobado

@@ -10,3 +10,6 @@ storage
 .prisma
 apps/api/storage
 generated
+docs/
+.agents/
+docs-project/

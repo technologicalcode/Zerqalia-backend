@@ -15,7 +15,8 @@ import { AppError } from '../../common/errors/app-error';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { assertUrlPolicy, parseIntegrationUrl } from '../../common/ssrf/ssrf';
 import { AuditService } from '../audit/audit.service';
-import { HttpRestAdapter } from '../execution/adapters/http.adapter';
+import { AppliedAuth, HttpRestAdapter } from '../execution/adapters/http.adapter';
+import { TokenService } from '../auth-routes/token.service';
 import { OrganizationsService } from '../organizations/organizations.service';
 import { UsageService } from '../usage/usage.service';
 import { countDemoIntegrations, ensureDemoClinic } from './demo-bootstrap.util';
@@ -37,6 +38,7 @@ export class IntegrationsService {
     private readonly usage: UsageService,
     private readonly config: AppConfigService,
     private readonly orgs: OrganizationsService,
+    private readonly tokens: TokenService,
   ) {}
 
   private policy() {
@@ -218,10 +220,15 @@ export class IntegrationsService {
         };
       }
 
-      const path = await this.resolveProbePath(integrationId, dto.path);
+      const { path, authRouteId } = await this.resolveProbe(integration.organizationId, integrationId, dto.path);
       const secret = await this.loadSecret(integrationId);
       if (integration.authMethod !== AuthMethod.NONE && !secret) {
         throw AppError.validation('La integración requiere credenciales antes de probar la conexión');
+      }
+      // La prueba usa el mismo login registrado que usará el chat al consultar el endpoint.
+      let probeAuth: AppliedAuth | undefined;
+      if (authRouteId) {
+        probeAuth = await this.tokens.authFor(integration.organizationId, authRouteId);
       }
 
       const http = new HttpRestAdapter(this.policy());
@@ -229,6 +236,7 @@ export class IntegrationsService {
         integration,
         path,
         secret,
+        auth: probeAuth,
         timeoutMs: integration.timeoutMs,
         maxResponseBytes: Math.min(integration.maxResponseBytes, 65_536),
       });
@@ -244,12 +252,12 @@ export class IntegrationsService {
         action: 'integration.test',
         resourceType: 'integration',
         resourceId: integrationId,
-        metadata: { path, statusCode: probe.statusCode, durationMs: probe.durationMs },
+        metadata: { path, authRouteId, statusCode: probe.statusCode, durationMs: probe.durationMs },
       });
       return {
         ok: true,
         adapter: 'REST',
-        message: `Conexión OK (HTTP ${probe.statusCode}, ${probe.durationMs} ms) en ${path}`,
+        message: `Conexión OK (HTTP ${probe.statusCode}, ${probe.durationMs} ms) en ${path}${authRouteId ? ' con el login registrado' : ''}`,
         path,
         statusCode: probe.statusCode,
         durationMs: probe.durationMs,
@@ -342,19 +350,37 @@ export class IntegrationsService {
     }
   }
 
-  private async resolveProbePath(integrationId: string, requested?: string): Promise<string> {
+  /**
+   * Ruta a probar y login registrado que le corresponde. Si la ruta es de un endpoint
+   * registrado se usa su autenticación (Operation.authRouteId); si no lo es y la fuente
+   * tiene un único login activo, se usa ese.
+   */
+  private async resolveProbe(
+    organizationId: string,
+    integrationId: string,
+    requested?: string,
+  ): Promise<{ path: string; authRouteId: string | null }> {
+    let path: string | null = null;
     if (requested?.trim()) {
-      const path = requested.trim().startsWith('/') ? requested.trim() : `/${requested.trim()}`;
+      path = requested.trim().startsWith('/') ? requested.trim() : `/${requested.trim()}`;
       if (path.includes('://') || path.includes('..')) {
         throw AppError.validation('Ruta de prueba inválida');
       }
-      return path.slice(0, 500);
+      path = path.slice(0, 500);
     }
     const operation = await this.prisma.operation.findFirst({
-      where: { integrationId, httpMethod: HttpMethod.GET },
+      where: { integrationId, organizationId, httpMethod: HttpMethod.GET, ...(path ? { path } : {}) },
       orderBy: [{ enabled: 'desc' }, { createdAt: 'asc' }],
     });
-    return operation?.path ?? '/';
+    if (operation) {
+      return { path: path ?? operation.path, authRouteId: operation.authRouteId };
+    }
+    const routes = await this.prisma.authRoute.findMany({
+      where: { integrationId, organizationId, enabled: true },
+      select: { id: true },
+      take: 2,
+    });
+    return { path: path ?? '/', authRouteId: routes.length === 1 ? routes[0].id : null };
   }
 
   private assertBaseUrl(kind: IntegrationKind, baseUrl: string) {

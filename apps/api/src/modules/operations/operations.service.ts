@@ -6,6 +6,7 @@ import { requireOrg } from '../../common/auth/org-scope.util';
 import { AppError } from '../../common/errors/app-error';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
+import { AuthRoutesService } from '../auth-routes/auth-routes.service';
 import { UsageService } from '../usage/usage.service';
 import { CreateContextDto, CreateOperationDto, UpdateOperationDto } from './operations.dto';
 
@@ -15,6 +16,7 @@ export class OperationsService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly usage: UsageService,
+    private readonly authRoutes: AuthRoutesService,
   ) {}
 
   async list(auth: RequestAuth, organizationId: string) {
@@ -52,6 +54,14 @@ export class OperationsService {
     const membership = requireOrg(auth, integration.organizationId);
     if (!membership.permissions.includes(PERMISSIONS.OPERATIONS_WRITE)) throw AppError.forbidden();
     if (!dto.path.startsWith('/')) throw AppError.validation('La ruta debe comenzar por /');
+    if (dto.httpMethod !== HttpMethod.GET && !dto.readOnlyDeclared) {
+      throw AppError.validation(
+        'Un endpoint que no sea GET debe marcarse explícitamente como "solo consulta" (readOnlyDeclared)',
+      );
+    }
+    if (dto.authRouteId) {
+      await this.authRoutes.assertUsable(integration.organizationId, dto.authRouteId);
+    }
 
     const reservation = await this.usage.reserve({
       organizationId: integration.organizationId,
@@ -81,6 +91,8 @@ export class OperationsService {
         timeoutMs: dto.timeoutMs ?? 10_000,
         lifecycle: OperationLifecycle.DRAFT,
         enabled: false,
+        authRouteId: dto.authRouteId ?? null,
+        readOnlyDeclared: dto.readOnlyDeclared ?? false,
       },
     });
     await this.usage.commit(reservation.id, 1);
@@ -115,6 +127,14 @@ export class OperationsService {
         );
       }
     }
+    if (dto.readOnlyDeclared === false && operation.httpMethod !== HttpMethod.GET) {
+      throw AppError.validation(
+        'Un endpoint que no sea GET debe permanecer marcado como "solo consulta" (readOnlyDeclared)',
+      );
+    }
+    if (dto.authRouteId) {
+      await this.authRoutes.assertUsable(operation.organizationId, dto.authRouteId);
+    }
 
     const updated = await this.prisma.operation.update({
       where: { id: operationId },
@@ -125,6 +145,8 @@ export class OperationsService {
         enabled: dto.enabled,
         argumentSchema: dto.argumentSchema as object | undefined,
         sensitivity: dto.sensitivity,
+        authRouteId: dto.authRouteId === '' ? null : dto.authRouteId,
+        readOnlyDeclared: dto.readOnlyDeclared,
       },
     });
     await this.audit.record({

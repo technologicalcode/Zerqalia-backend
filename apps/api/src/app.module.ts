@@ -21,6 +21,8 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
 import { OperationsModule } from './modules/operations/operations.module';
 import { OrganizationsModule } from './modules/organizations/organizations.module';
 import { PlansModule } from './modules/plans/plans.module';
+import { AuthRoutesModule } from './modules/auth-routes/auth-routes.module';
+import { SourcesModule } from './modules/sources/sources.module';
 import { UsageModule } from './modules/usage/usage.module';
 
 @Module({
@@ -49,6 +51,8 @@ import { UsageModule } from './modules/usage/usage.module';
     AuthModule,
     OrganizationsModule,
     IntegrationsModule,
+    AuthRoutesModule,
+    SourcesModule,
     OperationsModule,
     ExecutionModule,
   ],

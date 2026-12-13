@@ -12,19 +12,74 @@ export const EXPECTED_OUTPUTS = [
 
 export type ExpectedOutput = (typeof EXPECTED_OUTPUTS)[number];
 
+const STEP_ID = z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/);
+/** Nombre de campo de la respuesta (admite rutas con punto, p. ej. "sede.nombre"). */
+const FIELD_NAME = z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_ .-]{0,99}$/);
+
+export const CALCULATION_AGGREGATES = ['count', 'count_distinct', 'sum', 'avg', 'min', 'max'] as const;
+export const CALCULATION_FILTER_OPS = ['eq', 'neq', 'in', 'not_in', 'gt', 'gte', 'lt', 'lte', 'contains'] as const;
+export const TIME_BUCKETS = ['day', 'month', 'year'] as const;
+
+/**
+ * Cálculo declarativo que la IA pide y el backend ejecuta de forma determinista
+ * sobre las filas devueltas por los pasos. La IA nunca calcula cifras.
+ */
+export const CalculationSpecSchema = z.object({
+  id: STEP_ID,
+  title: z.string().min(1).max(160),
+  /** Pasos cuyas filas se combinan. Vacío = todos los pasos que respondieron. */
+  steps: z.array(STEP_ID).max(12).default([]),
+  filters: z
+    .array(
+      z.object({
+        field: FIELD_NAME,
+        op: z.enum(CALCULATION_FILTER_OPS),
+        value: z.union([scalar, z.array(z.union([z.string(), z.number(), z.boolean()])).max(50)]),
+      }),
+    )
+    .max(10)
+    .default([]),
+  groupBy: z
+    .array(z.object({ field: FIELD_NAME, bucket: z.enum(TIME_BUCKETS).optional() }))
+    .max(2)
+    .default([]),
+  metrics: z
+    .array(
+      z.object({
+        aggregate: z.enum(CALCULATION_AGGREGATES),
+        field: FIELD_NAME.optional(),
+        label: z.string().max(80).optional(),
+      }),
+    )
+    .min(1)
+    .max(4)
+    .default([{ aggregate: 'count' }]),
+  /** Compara la métrica entre pasos (p. ej. dos periodos): agrega diferencia y variación %. */
+  compareSteps: z.boolean().default(false),
+  sort: z.object({ by: z.string().max(100), direction: z.enum(['asc', 'desc']).default('desc') }).optional(),
+  limit: z.number().int().positive().max(500).optional(),
+});
+
+export type CalculationSpec = z.infer<typeof CalculationSpecSchema>;
+
 export const ExecutionPlanSchema = z.object({
   objective: z.string().min(1).max(2000),
   expectedOutput: z.enum(EXPECTED_OUTPUTS),
   steps: z
     .array(
       z.object({
-        id: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
+        id: STEP_ID,
         operationId: z.string().uuid(),
+        /** Nombre corto del paso para mostrar en comparaciones (p. ej. "Noviembre 2026"). */
+        label: z.string().max(80).optional(),
         arguments: z.record(scalar).default({}),
-        dependsOn: z.array(z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/)).max(20).default([]),
+        dependsOn: z.array(STEP_ID).max(20).default([]),
+        /** Parámetros que la IA propuso pero el endpoint no declara: se descartan y se informan. */
+        ignoredArguments: z.array(z.string().max(100)).max(20).optional(),
       }),
     )
     .max(12),
+  calculations: z.array(CalculationSpecSchema).max(4).default([]),
   limits: z
     .object({
       maxRows: z.number().int().positive().max(10_000).optional(),
@@ -70,6 +125,17 @@ export interface PlanCatalogOp {
   id: string;
   name: string;
   path: string;
+  /** JSON Schema de los parámetros declarados del endpoint. */
+  argumentSchema?: Record<string, unknown>;
+}
+
+function declaredArguments(op: PlanCatalogOp | undefined): { names: Set<string>; required: string[] } | null {
+  const schema = op?.argumentSchema;
+  if (!schema || typeof schema !== 'object') return null;
+  const props = schema.properties;
+  const names = new Set(props && typeof props === 'object' ? Object.keys(props as Record<string, unknown>) : []);
+  const required = Array.isArray(schema.required) ? (schema.required as unknown[]).filter((r): r is string => typeof r === 'string') : [];
+  return { names, required };
 }
 
 function isExpectedOutput(value: string): value is ExpectedOutput {
@@ -89,42 +155,37 @@ export function looksLikeDataQuestion(question: string): boolean {
   );
 }
 
-function monthRange(offset: number): { from: string; to: string } {
-  const now = new Date();
-  const date = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + offset, 1));
-  const from = date.toISOString().slice(0, 10);
-  const end = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0));
-  return { from, to: end.toISOString().slice(0, 10) };
-}
-
+/**
+ * Plan mínimo cuando la IA no propone pasos para una pregunta de datos: solo usa
+ * endpoints que no exigen parámetros, sin argumentos (nunca se inventan valores).
+ */
 export function fallbackPlanFromCatalog(
   catalog: PlanCatalogOp[],
   question: string,
   expectedOutput: ExpectedOutput,
 ): unknown {
-  const preferred = catalog.filter((op) => /atenci/i.test(`${op.name} ${op.path}`));
-  const selected = (preferred.length ? preferred : catalog).slice(0, 4);
-  const current = monthRange(0);
-  const previous = monthRange(-1);
-  const compare = /compar|anterior|mes/i.test(question);
-  const steps = selected.flatMap((op, index) => {
-    const base = {
-      operationId: op.id,
-      arguments: current,
-      dependsOn: [] as string[],
-    };
-    if (!compare) {
-      return [{ ...base, id: `step_${index + 1}` }];
-    }
-    return [
-      { ...base, id: `step_${index + 1}a` },
-      { ...base, id: `step_${index + 1}b`, arguments: previous },
-    ];
+  const callable = catalog.filter((op) => (declaredArguments(op)?.required.length ?? 0) === 0);
+  const words = question
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length > 3);
+  const matches = callable.filter((op) => {
+    const text = `${op.name} ${op.path}`.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    return words.some((w) => text.includes(w.slice(0, Math.max(4, w.length - 2))));
   });
+  const steps = matches.slice(0, 4).map((op, index) => ({
+    id: `step_${index + 1}`,
+    operationId: op.id,
+    arguments: {},
+    dependsOn: [] as string[],
+  }));
   return {
     objective: question.slice(0, 2000) || 'Consultar fuentes autorizadas',
     expectedOutput,
     steps,
+    calculations: [],
     limits: { maxRows: 1000, timeoutMs: 20_000 },
   };
 }
@@ -201,21 +262,26 @@ export function normalizeExecutionPlan(
         typeof step.id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(step.id)
           ? step.id
           : `step_${index + 1}`;
-      const arguments_ = flattenArgs(step.arguments ?? step.args ?? step.params ?? step.parameters);
-      if (looksLikeDataQuestion(question)) {
-        const current = monthRange(0);
-        if (typeof arguments_.from !== 'string' || !/^\d{4}-\d{2}-\d{2}/.test(arguments_.from)) {
-          arguments_.from = current.from;
-        }
-        if (typeof arguments_.to !== 'string' || !/^\d{4}-\d{2}-\d{2}/.test(arguments_.to)) {
-          arguments_.to = current.to;
+      const proposed = flattenArgs(step.arguments ?? step.args ?? step.params ?? step.parameters);
+      // Solo se conservan los parámetros que el endpoint declara; el resto se informa.
+      const declared = declaredArguments(catalog.find((op) => op.id === operationId));
+      const arguments_: Record<string, string | number | boolean | null> = {};
+      const ignoredArguments: string[] = [];
+      for (const [key, value] of Object.entries(proposed)) {
+        if (declared && !declared.names.has(key)) {
+          ignoredArguments.push(key.slice(0, 100));
+        } else if (value !== null && value !== '') {
+          arguments_[key] = value;
         }
       }
+      const label = typeof step.label === 'string' && step.label.trim() ? step.label.trim().slice(0, 80) : undefined;
       return {
         id,
         operationId,
+        ...(label ? { label } : {}),
         arguments: arguments_,
         dependsOn: Array.isArray(step.dependsOn) ? step.dependsOn : [],
+        ...(ignoredArguments.length ? { ignoredArguments: ignoredArguments.slice(0, 20) } : {}),
       };
     })
     .filter((step): step is NonNullable<typeof step> => Boolean(step));
@@ -224,10 +290,21 @@ export function normalizeExecutionPlan(
     return fallbackPlanFromCatalog(catalog, question, expectedOutput);
   }
 
+  const rawCalcs = root.calculations ?? root.calculation;
+  const calculations = (Array.isArray(rawCalcs) ? rawCalcs : rawCalcs ? [rawCalcs] : [])
+    .filter((c): c is Record<string, unknown> => Boolean(c) && typeof c === 'object' && !Array.isArray(c))
+    .slice(0, 4)
+    .map((c, index) => ({
+      ...c,
+      id: typeof c.id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(c.id) ? c.id : `calc_${index + 1}`,
+      title: typeof c.title === 'string' && c.title.trim() ? c.title.trim().slice(0, 160) : `Cálculo ${index + 1}`,
+    }));
+
   return {
     objective: String(root.objective ?? root.goal ?? question).slice(0, 2000) || question,
     expectedOutput,
     steps,
+    calculations,
     limits: root.limits,
   };
 }

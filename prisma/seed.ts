@@ -254,11 +254,18 @@ async function seedOperation(input: {
 async function main() {
   const plan = await upsertPlan();
   const demo = await upsertUser('demo@zerqalia.app', 'Ana Demo', 'demo1234');
+  const clinicDemo = await upsertUser('clinica-demo@zerqalia.app', 'Admin Clínica Demo', 'demo1234');
   const other = await upsertUser('otro@zerqalia.app', 'Otro Tenant', 'otro1234');
   await upsertOrg('clinica-demo', 'Clínica Demo', demo.id, plan.id);
+  const orgClinicApi = await upsertOrg('clinica-api-demo', 'Clínica API Demo', clinicDemo.id, plan.id);
   await upsertOrg('otra-empresa', 'Otra Empresa', other.id, plan.id);
-  // Sin fuentes: las empresas arrancan limpias (sin DEMO_REST ni REST).
-  console.log('Seed listo. Demo: demo@zerqalia.app / demo1234 (sin fuentes)');
+  await seedDemoClinic(orgClinicApi.id, clinicDemo.id);
+  console.log(
+    'Seed listo.\n' +
+      '  Cuenta PDF/demo: clinica-demo@zerqalia.app / demo1234 (fuentes DEMO_REST)\n' +
+      '  Cuenta vacía: demo@zerqalia.app / demo1234 (org sin fuentes; usa demo/bootstrap)\n' +
+      '  Ver docs/demo-api-clinica.md para mapear API-Clinica.pdf',
+  );
 }
 
 main()

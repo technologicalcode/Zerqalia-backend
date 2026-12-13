@@ -29,11 +29,25 @@ import { AuditService } from '../audit/audit.service';
 import { AI_PROVIDER } from '../ai/ai.module';
 import { AIProvider, CatalogOperation, ConversationTurn } from '../ai/ai.types';
 import { IntegrationsService } from '../integrations/integrations.service';
+import { TokenService } from '../auth-routes/token.service';
 import { UsageService } from '../usage/usage.service';
 import { DemoRestAdapter } from './adapters/demo.adapter';
-import { HttpRestAdapter } from './adapters/http.adapter';
+import { AppliedAuth, HttpRestAdapter } from './adapters/http.adapter';
 import { validateArguments } from './argument-validator';
-import { NormalizedResult, normalizeExecution, previewForAi } from './result-normalizer';
+import { NormalizedResult, StepOutput, extractRows, normalizeExecution, previewForAi } from './result-normalizer';
+
+/** Algunos modelos devuelven highlights/limitations como objeto o texto: se pasan a lista. */
+function coerceExplain(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const out = { ...(raw as Record<string, unknown>) };
+  for (const key of ['highlights', 'limitations']) {
+    const v = out[key];
+    if (typeof v === 'string') out[key] = v.trim() ? [v] : [];
+    else if (v && typeof v === 'object' && !Array.isArray(v)) out[key] = Object.values(v).map((x) => String(x));
+    if (Array.isArray(out[key])) out[key] = (out[key] as unknown[]).map((x) => String(x).slice(0, 400)).slice(0, 20);
+  }
+  return out;
+}
 import { QueueService } from '../../common/queue/queue.service';
 
 @Injectable()
@@ -49,6 +63,7 @@ export class ExecutionService {
     private readonly integrations: IntegrationsService,
     private readonly audit: AuditService,
     private readonly queue: QueueService,
+    private readonly authTokens: TokenService,
   ) {}
 
   async get(auth: RequestAuth, executionId: string) {
@@ -100,10 +115,15 @@ export class ExecutionService {
       await this.setStatus(run.id, ExecutionStatus.PLANNING);
       const catalog = await this.loadCatalog(run.organizationId);
       const history = await this.loadConversationHistory(run);
-      const rawPlan = await this.ai.plan({ question: run.question, operations: catalog, history });
+      const rawPlan = await this.ai.plan({
+        question: run.question,
+        operations: catalog,
+        history,
+        today: this.today(),
+      });
       const normalizedPlan = normalizeExecutionPlan(
         rawPlan,
-        catalog.map((op) => ({ id: op.id, name: op.name, path: op.path })),
+        catalog.map((op) => ({ id: op.id, name: op.name, path: op.path, argumentSchema: op.argumentSchema })),
         run.question,
       );
       assertPlanHasNoSideChannels(normalizedPlan);
@@ -149,12 +169,8 @@ export class ExecutionService {
       }
 
       await this.setStatus(run.id, ExecutionStatus.RUNNING);
-      const stepOutputs: Array<{
-        stepId: string;
-        operationName: string;
-        payload?: unknown;
-        failed?: string;
-      }> = [];
+      const stepOutputs: StepOutput[] = [];
+      const catalogById = new Map(catalog.map((op) => [op.id, op]));
 
       for (const step of plan.steps) {
         if (await this.wasCancelled(run.id)) {
@@ -195,7 +211,12 @@ export class ExecutionService {
           stepOutputs.push({
             stepId: step.id,
             operationName: operation.name,
+            label: step.label,
             payload: result.payload,
+            operationId: operation.id,
+            arguments: args,
+            fieldDefinitions: catalogById.get(operation.id)?.fieldDefinitions,
+            ignoredArguments: step.ignoredArguments,
           });
         } catch (err) {
           const message = err instanceof Error ? err.message : 'Error de fuente';
@@ -209,11 +230,21 @@ export class ExecutionService {
               finishedAt: new Date(),
             },
           });
-          stepOutputs.push({ stepId: step.id, operationName: operation.name, failed: message });
+          stepOutputs.push({
+            stepId: step.id,
+            operationName: operation.name,
+            label: step.label,
+            failed: message,
+            ignoredArguments: step.ignoredArguments,
+          });
         }
       }
 
-      const normalized = normalizeExecution({ question: run.question, steps: stepOutputs });
+      const normalized = normalizeExecution({
+        question: run.question,
+        steps: stepOutputs,
+        calculations: plan.calculations,
+      });
       const explain = await this.explainResults(run.question, normalized, history);
       const partial = normalized.sourceFailures.length > 0;
       const status = partial
@@ -288,6 +319,7 @@ export class ExecutionService {
           objective: run.question,
           expectedOutput: 'answer',
           steps: [],
+          calculations: [],
         });
         return;
       }
@@ -324,6 +356,7 @@ export class ExecutionService {
           notes: ['Sin consulta a fuentes'],
           demo: false,
           sourceFailures: [],
+          sources: [],
         } as Prisma.InputJsonValue,
         finishedAt: new Date(),
         errorMessage: null,
@@ -375,7 +408,7 @@ export class ExecutionService {
         normalized: previewForAi(normalized),
         history,
       });
-      return ExplainResultSchema.parse(explainRaw);
+      return ExplainResultSchema.parse(coerceExplain(explainRaw));
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.logger.warn(`explain_fallback_local ${message}`);
@@ -384,7 +417,10 @@ export class ExecutionService {
       );
       return {
         explanation: this.formatAnswer(
-          'Consulté las fuentes autorizadas y preparé el resumen con los datos disponibles.',
+          [
+            'Consulté las fuentes autorizadas y preparé el resumen con los datos disponibles.',
+            ...normalized.notes,
+          ].join(' '),
           normalized,
         ),
         highlights: highlights ?? [],
@@ -421,6 +457,7 @@ export class ExecutionService {
         contexts: { where: { status: ContextStatus.APPROVED }, orderBy: { version: 'desc' }, take: 1 },
       },
     });
+    const observed = await this.observedFields(operations.map((op) => op.id), organizationId);
     return operations
       .filter((op) => op.contexts[0])
       .map((op) => ({
@@ -432,6 +469,9 @@ export class ExecutionService {
         purpose: op.contexts[0].purpose,
         functionalDescription: op.contexts[0].functionalDescription,
         argumentSchema: op.argumentSchema as Record<string, unknown>,
+        fieldDefinitions: op.contexts[0].fieldDefinitions as Record<string, unknown>,
+        observedFields: observed.get(op.id) ?? [],
+        examples: op.contexts[0].examples as Record<string, unknown>,
         integrationName: op.integration.name,
       }));
   }
@@ -459,6 +499,10 @@ export class ExecutionService {
         args,
       });
     }
+    let auth: AppliedAuth | undefined;
+    if (operation.authRouteId) {
+      auth = await this.authTokens.authFor(operation.organizationId, operation.authRouteId);
+    }
     const secret = await this.integrations.loadSecret(operation.integrationId);
     const http = new HttpRestAdapter(this.config.ssrfPolicy);
     return http.execute({
@@ -467,9 +511,42 @@ export class ExecutionService {
       method: 'GET',
       args,
       secret,
+      auth,
       timeoutMs: Math.min(operation.timeoutMs, operation.integration.timeoutMs),
       maxResponseBytes: Math.min(operation.maxResponseBytes, operation.integration.maxResponseBytes),
     });
+  }
+
+  /**
+   * Nombres de campo vistos en la última respuesta real de cada endpoint. Completan el
+   * diccionario para que la IA no adivine nombres (solo nombres, nunca valores).
+   */
+  private async observedFields(operationIds: string[], organizationId: string): Promise<Map<string, string[]>> {
+    const out = new Map<string, string[]>();
+    if (!operationIds.length) return out;
+    const last = await this.prisma.toolExecution.findMany({
+      where: { organizationId, operationId: { in: operationIds }, status: StepStatus.SUCCEEDED },
+      orderBy: { createdAt: 'desc' },
+      distinct: ['operationId'],
+      select: { operationId: true, preview: true },
+    });
+    for (const t of last) {
+      const names = new Set<string>();
+      for (const row of extractRows(t.preview).slice(0, 50)) {
+        for (const [k, v] of Object.entries(row)) if (v === null || typeof v !== 'object') names.add(k);
+      }
+      if (names.size) out.set(t.operationId, [...names].slice(0, 60));
+    }
+    return out;
+  }
+
+  /** Fecha de hoy (zona horaria del servidor) para que la IA resuelva "este mes", "ayer", etc. */
+  private today(): { date: string; weekday: string; timeZone: string } {
+    const now = new Date();
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    const date = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+    const weekday = new Intl.DateTimeFormat('es', { timeZone, weekday: 'long' }).format(now);
+    return { date, weekday, timeZone };
   }
 
   private formatAnswer(explanation: string, normalized: NormalizedResult): string {

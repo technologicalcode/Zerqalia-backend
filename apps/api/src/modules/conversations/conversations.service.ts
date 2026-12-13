@@ -8,6 +8,7 @@ import { AppError } from '../../common/errors/app-error';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { QueueService } from '../../common/queue/queue.service';
 import { CreateConversationDto, SendMessageDto } from './conversations.dto';
+import { toHistoryExecution } from './message-result.util';
 
 @Injectable()
 export class ConversationsService {
@@ -49,10 +50,29 @@ export class ConversationsService {
 
   async messages(auth: RequestAuth, conversationId: string) {
     const conversation = await this.get(auth, conversationId);
-    return this.prisma.message.findMany({
+    const messages = await this.prisma.message.findMany({
       where: { conversationId: conversation.id, organizationId: conversation.organizationId },
       orderBy: { createdAt: 'asc' },
     });
+    // El resultado (tablas, avisos) vive en la ejecución; se adjunta a la
+    // respuesta del asistente para que el chat se vea igual al recargar.
+    const executionIds = [
+      ...new Set(
+        messages.filter((m) => m.role === 'ASSISTANT' && m.executionId).map((m) => m.executionId as string),
+      ),
+    ];
+    const runs = executionIds.length
+      ? await this.prisma.executionRun.findMany({
+          where: { id: { in: executionIds }, organizationId: conversation.organizationId },
+          select: { id: true, status: true, explanation: true, errorMessage: true, resultSummary: true },
+        })
+      : [];
+    const byId = new Map(runs.map((run) => [run.id, toHistoryExecution(run)]));
+    return messages.map((message) => ({
+      ...message,
+      execution:
+        message.role === 'ASSISTANT' && message.executionId ? byId.get(message.executionId) ?? null : null,
+    }));
   }
 
   async send(auth: RequestAuth, conversationId: string, dto: SendMessageDto) {

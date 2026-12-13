@@ -8,22 +8,41 @@ API y worker para la plataforma de métricas en lenguaje humano. El backend cone
 
 ## Setup local
 
+Arranque habitual (**conserva** tus datos; solo aplica migraciones pendientes):
+
+```bash
+pnpm install   # solo la primera vez
+pnpm dev
+```
+
+Cargar / refrescar cuentas demo (`demo@zerqalia.app` / `demo1234`) **sin** borrar el resto de la BD:
+
+```bash
+pnpm dev:seed
+```
+
+Base local **vacía** + migraciones + seed (destructivo):
+
+```bash
+pnpm dev:reset
+```
+
+Con colas BullMQ en la misma terminal:
+
+```bash
+pnpm dev -- --worker
+```
+
+Manual (si ya tienes Postgres/Redis):
+
 ```bash
 cp .env.example .env
-docker compose up -d postgres redis
-pnpm install
-pnpm prisma:generate
-pnpm prisma migrate deploy
-pnpm prisma:seed
+pnpm prisma:generate && pnpm prisma:migrate:deploy
 pnpm dev:api
+# opcional: pnpm dev:worker
 ```
 
-En otra terminal (opcional, para procesar colas):
-```bash
-pnpm dev:worker
-```
-
-Documentación Swagger: `http://localhost:3000/docs`
+Swagger: `http://localhost:3001/docs` (puerto según `PORT` en `.env`)
 
 ## Arquitectura
 
@@ -50,7 +69,10 @@ Ver [docs/architecture.md](./docs/architecture.md) para el flujo completo.
 ## Scripts
 
 ```bash
-pnpm dev:api              # API en modo desarrollo
+pnpm dev                  # Docker + migrate + API (sin seed)
+pnpm dev:seed             # + seed demo
+pnpm dev:reset            # BD vacía + migrate + seed + API
+pnpm dev:api              # Solo API (sin Docker/Prisma)
 pnpm dev:worker           # Worker en modo desarrollo
 pnpm test                 # Tests unitarios
 pnpm test:e2e             # Tests e2e
