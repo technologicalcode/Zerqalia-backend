@@ -12,4 +12,6 @@ apps/api/storage
 generated
 docs/
 .agents/
+docs-project/docs/
 docs-project/
+.agents/
